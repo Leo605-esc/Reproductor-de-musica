@@ -102,18 +102,19 @@ let S=JSON.parse(localStorage.sb||'null'),me=JSON.parse(localStorage.me||'null')
 const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=t=>{t=Math.floor(t||0);return Math.floor(t/60)+':'+String(t%60).padStart(2,'0')};
 function toast(m){const t=$('#to');t.textContent=m;t.hidden=false;clearTimeout(t.h);t.h=setTimeout(()=>t.hidden=true,2500)}
-const idb=new Promise(r=>{const o=indexedDB.open('rm',2);o.onupgradeneeded=()=>{const d=o.result;if(!d.objectStoreNames.contains('s'))d.createObjectStore('s',{keyPath:'id'});if(!d.objectStoreNames.contains('a'))d.createObjectStore('a')};o.onsuccess=()=>r(o.result)});
-const tx=async(st,m,f)=>{const d=await idb;return new Promise((res,rej)=>{const t=d.transaction(st,m),r=f(t.objectStore(st));t.oncomplete=()=>res(r.result);t.onerror=()=>rej(t.error)})};
+const idb=new Promise((r,j)=>{const o=indexedDB.open('rm',2);o.onerror=()=>j(o.error);o.onblocked=()=>toast('Cierra las otras ventanas de la app');o.onsuccess=()=>{o.result.onversionchange=()=>o.result.close();r(o.result)};o.onupgradeneeded=()=>{const d=o.result;if(!d.objectStoreNames.contains('s'))d.createObjectStore('s',{keyPath:'id'});if(!d.objectStoreNames.contains('a'))d.createObjectStore('a')};});
+const tx=async(st,m,f)=>{const d=await Promise.race([idb,new Promise((_,j)=>setTimeout(()=>j(new Error('La base local no responde. Cierra la app y ábrela otra vez.')),10000))]);return new Promise((res,rej)=>{const t=d.transaction(st,m),r=f(t.objectStore(st));t.oncomplete=()=>res(r.result);t.onerror=()=>rej(t.error)})};
 const dbAll=()=>tx('s','readonly',s=>s.getAll()),dbPut=x=>tx('s','readwrite',s=>s.put(x)),getA=i=>tx('a','readonly',s=>s.get(i)),putA=(i,b)=>tx('a','readwrite',s=>s.put(b,i)),dbDel=async i=>{await tx('s','readwrite',s=>s.delete(i));await tx('a','readwrite',s=>s.delete(i))};
+const ft=(u,o,ms=12000)=>{const ac=new AbortController(),t=setTimeout(()=>ac.abort(),ms);return fetch(u,{...o,signal:ac.signal}).finally(()=>clearTimeout(t))};
 function setS(d){S={access_token:d.access_token,refresh_token:d.refresh_token,exp:d.expires_at||Date.now()/1000+d.expires_in,uid:d.user.id};localStorage.sb=JSON.stringify(S)}
-async function refresh(){try{const r=await fetch(U+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:K,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:S.refresh_token})});if(r.ok)setS(await r.json());else if(r.status<500){S=null;localStorage.removeItem('sb');location.reload()}}catch(e){}}
+async function refresh(){try{const r=await ft(U+'/auth/v1/token?grant_type=refresh_token',{method:'POST',headers:{apikey:K,'Content-Type':'application/json'},body:JSON.stringify({refresh_token:S.refresh_token})});if(r.ok)setS(await r.json());else if([400,401,403].includes(r.status)){S=null;localStorage.removeItem('sb');location.reload()}}catch(e){}}
 async function api(p,o={},raw){if(S&&S.exp<Date.now()/1000+60&&navigator.onLine)await refresh();
-const r=await fetch(U+p,{...o,headers:{apikey:K,Authorization:'Bearer '+S.access_token,...(o.headers||{})}});
+const r=await ft(U+p,{...o,headers:{apikey:K,Authorization:'Bearer '+S.access_token,...(o.headers||{})}},p.startsWith('/storage')?180000:12000);
 if(!r.ok)throw new Error((await r.json().catch(()=>({}))).message||r.status);return raw?r:r.json().catch(()=>null)}
 async function auth(reg){const e=$('#nm').value.trim().toLowerCase()+'@musica.app',p=$('#pw').value,h={apikey:K,'Content-Type':'application/json'};$('#err').textContent='';
-try{if(reg){const r=await fetch(U+'/auth/v1/signup',{method:'POST',headers:h,body:JSON.stringify({email:e,password:p})});if(!r.ok)throw new Error('Ese nombre no está permitido, ya existe o la contraseña es muy corta')}
-const r=await fetch(U+'/auth/v1/token?grant_type=password',{method:'POST',headers:h,body:JSON.stringify({email:e,password:p})});
-if(!r.ok)throw new Error('Nombre o contraseña incorrectos');setS(await r.json());start()}catch(x){$('#err').textContent=x.message}}
+try{if(reg){const r=await ft(U+'/auth/v1/signup',{method:'POST',headers:h,body:JSON.stringify({email:e,password:p})});if(!r.ok)throw new Error('Ese nombre no está permitido, ya existe o la contraseña es muy corta')}
+const r=await ft(U+'/auth/v1/token?grant_type=password',{method:'POST',headers:h,body:JSON.stringify({email:e,password:p})});
+if(!r.ok)throw new Error('Nombre o contraseña incorrectos');setS(await r.json());start()}catch(x){$('#err').textContent=x.name=='AbortError'?'Sin respuesta. Revisa tu Internet e inténtalo otra vez.':x.message}}
 async function load(){songs=await dbAll();let mig=0;for(const x of songs)if(x.a){mig=1;await putA(x.id,x.a);const{a,...m}=x;await dbPut(m)}if(mig)songs=await dbAll();songs.sort((a,b)=>(b.created_at||'').localeCompare(a.created_at||''))}
 async function flush(){for(const id of [...pend]){try{await api('/rest/v1/rpc/increment_play',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({song:id})});pend.splice(pend.indexOf(id),1);localStorage.pp=JSON.stringify(pend)}catch(e){break}}}
 let syncing=false;
@@ -126,7 +127,7 @@ favs=new Set((await api('/rest/v1/favorites?select=song_id')).map(x=>x.song_id))
 plays={};(await api('/rest/v1/plays?select=song_id,count')).forEach(x=>plays[x.song_id]=x.count);localStorage.pl=JSON.stringify(plays);
 try{await plSync()}catch(e){}
 await load();render()}catch(e){}syncing=false}
-async function start(){$('#login').hidden=true;$('#app').hidden=false;await load();tint(songs.find(x=>x.id==localStorage.last));render();
+async function start(){$('#login').hidden=true;$('#app').hidden=false;$('#main').innerHTML='<small style="display:block;padding:40px;text-align:center">Cargando…</small>';try{await load()}catch(e){toast(e.message)}tint(songs.find(x=>x.id==localStorage.last));render();
 if(navigator.onLine){try{me=(await api('/rest/v1/profiles?select=*&id=eq.'+S.uid))[0];localStorage.me=JSON.stringify(me)}catch(e){}render();sync()}}
 const cu={},cv=s=>s.c?(cu[s.id]=cu[s.id]||URL.createObjectURL(s.c)):'',bg=s=>s.c?` style="background-image:url(${cv(s)})"`:'';
 const on=s=>queue[cur]&&queue[cur].id==s.id?' on':'';
@@ -241,6 +242,6 @@ Object.assign(s,b);if(f){s.c=f;if(cu[s.id]){URL.revokeObjectURL(cu[s.id]);delete
 if(queue[cur]&&queue[cur].id==s.id){$('#mt').textContent=$('#ft').textContent=t;$('#ma').innerHTML=$('#fa').innerHTML=arh(s)}
 $('#ef').hidden=true;render();edr();toast('Canción actualizada')}catch(e){toast('Error: '+e.message)}}
 addEventListener('online',sync);
-if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js');navigator.serviceWorker.addEventListener('message',e=>{if(e.data=='nueva')toast('Hay una versión nueva. Cierra la app y ábrela otra vez.')})}
 if(S)start();
 </script></body></html>
